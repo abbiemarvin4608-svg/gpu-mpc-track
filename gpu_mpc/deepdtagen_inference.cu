@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <fstream>
 #include <numeric>
+#include <thread>
 #include <omp.h>
 
 #include "ddg_orca.h"  // Forked Orca backend with mul/scalarmul for graph models
@@ -48,6 +49,106 @@
 #ifndef InfType
 #define InfType u64
 #endif
+
+
+// ── bounded-key single-slot handshake helpers ──────────────────────────────
+//
+// D2 pipeline uses one reusable key file per party:
+//
+//   Dealer:    write slot -> publish ready -> wait ack
+//   Evaluator: wait ready -> read slot -> compute -> publish ack
+//
+// Ready/ack markers are per chunk, while the large key slot itself is reused.
+//
+static std::string ddgKeySlotPath(
+    const std::string &root,
+    int party
+)
+{
+    return root + "/party" +
+           std::to_string(party) +
+           ".key";
+}
+
+static std::string ddgKeyMarkerPath(
+    const std::string &root,
+    int party,
+    const char *kind,
+    int chunk
+)
+{
+    char name[128];
+
+    snprintf(
+        name,
+        sizeof(name),
+        "party%d.%s.%05d",
+        party,
+        kind,
+        chunk
+    );
+
+    return root + "/" + std::string(name);
+}
+
+static void ddgWaitForFile(
+    const std::string &path,
+    const char *what
+)
+{
+    using namespace std::chrono;
+
+    auto deadline =
+        steady_clock::now() + minutes(30);
+
+    while (!std::filesystem::exists(path)) {
+        if (steady_clock::now() >= deadline) {
+            fprintf(
+                stderr,
+                "[DeepDTAGen] timeout waiting for %s: %s\n",
+                what,
+                path.c_str()
+            );
+            exit(1);
+        }
+
+        std::this_thread::sleep_for(
+            milliseconds(10)
+        );
+    }
+}
+
+static void ddgCreateMarker(
+    const std::string &path
+)
+{
+    std::ofstream f(
+        path,
+        std::ios::out |
+        std::ios::trunc
+    );
+
+    if (!f.good()) {
+        fprintf(
+            stderr,
+            "[DeepDTAGen] cannot create marker: %s\n",
+            path.c_str()
+        );
+        exit(1);
+    }
+
+    f << "1\n";
+    f.flush();
+
+    if (!f.good()) {
+        fprintf(
+            stderr,
+            "[DeepDTAGen] failed writing marker: %s\n",
+            path.c_str()
+        );
+        exit(1);
+    }
+}
 
 // Load a length-n fixed-point share file (headerless little-endian InfType —
 // u32 for BW=32, u64 for BW=64 — matching reference/share_data.py's bw mode)
@@ -265,19 +366,530 @@ int main(int argc, char *argv[])
         // Keygen uses r_protein = 0 for both parties (proteinEmb.d_data stays 0),
         // making the fused mask [r_d2 | 0]. Eval reconstructs the additive share
         // (0, P) to get P on both parties before concat.
-        loadShare(shareDir + "/x_share0.dat", X);
-        loadShare(shareDir + "/adj_share0.dat", A_hat);
-        loadShare(shareDir + "/mask_share0.dat", maskTiled);
-        // proteinEmb NOT loaded in keygen → d_data stays 0 → r_protein = 0
+        const char *chunkRootEnv = std::getenv("DDG_DEALER_CHUNK_ROOT");
+        const char *chunkCountEnv = std::getenv("DDG_DEALER_CHUNKS");
 
-        X.d_data         = (InfType *)moveToGPU((u8 *)X.data, X.size() * sizeof(InfType), nullptr);
-        A_hat.d_data     = (InfType *)moveToGPU((u8 *)A_hat.data, A_hat.size() * sizeof(InfType), nullptr);
-        maskTiled.d_data = (InfType *)moveToGPU((u8 *)maskTiled.data, maskTiled.size() * sizeof(InfType), nullptr);
-        proteinEmb.d_data = (InfType *)moveToGPU((u8 *)proteinEmb.data, proteinEmb.size() * sizeof(InfType), nullptr);
+        // Existing one-chunk behaviour remains the default.
+        if (!(chunkRootEnv && chunkRootEnv[0])) {
+            loadShare(shareDir + "/x_share0.dat", X);
+            loadShare(shareDir + "/adj_share0.dat", A_hat);
+            loadShare(shareDir + "/mask_share0.dat", maskTiled);
+            // proteinEmb NOT loaded in keygen → d_data stays 0 → r_protein = 0
 
-        auto &out = model->forward(X);
-        fss->output(out);
-        fss->close();
+            X.d_data =
+                (InfType *)moveToGPU(
+                    (u8 *)X.data,
+                    X.size() * sizeof(InfType),
+                    nullptr
+                );
+            A_hat.d_data =
+                (InfType *)moveToGPU(
+                    (u8 *)A_hat.data,
+                    A_hat.size() * sizeof(InfType),
+                    nullptr
+                );
+            maskTiled.d_data =
+                (InfType *)moveToGPU(
+                    (u8 *)maskTiled.data,
+                    maskTiled.size() * sizeof(InfType),
+                    nullptr
+                );
+            proteinEmb.d_data =
+                (InfType *)moveToGPU(
+                    (u8 *)proteinEmb.data,
+                    proteinEmb.size() * sizeof(InfType),
+                    nullptr
+                );
+
+            auto &out = model->forward(X);
+            fss->output(out);
+            fss->close();
+        }
+        else {
+            // Persistent fixed-shape dealer prototype.
+            //
+            // The model graph and backend are initialized once.  Each chunk
+            // refreshes the host inputs and copies them into reusable GPU input
+            // buffers.  flushChunk() resets only the key-buffer cursor; RNG and
+            // the pinned key allocation remain alive across chunks.
+            int nChunks = chunkCountEnv ? std::atoi(chunkCountEnv) : 0;
+            if (nChunks <= 0) {
+                fprintf(
+                    stderr,
+                    "[DeepDTAGen] DDG_DEALER_CHUNKS must be >= 1 "
+                    "when DDG_DEALER_CHUNK_ROOT is set\n"
+                );
+                exit(1);
+            }
+
+            std::string chunkRoot(chunkRootEnv);
+
+            printf(
+                "[DeepDTAGen] persistent dealer: chunks=%d BATCH=%d\n",
+                nChunks,
+                BATCH
+            );
+
+            // Reusable device buffers for the secret input leaves.
+            InfType *d_X_input =
+                (InfType *)gpuMalloc(X.size() * sizeof(InfType));
+            InfType *d_A_hat_input =
+                (InfType *)gpuMalloc(A_hat.size() * sizeof(InfType));
+            InfType *d_mask_input =
+                (InfType *)gpuMalloc(maskTiled.size() * sizeof(InfType));
+            InfType *d_protein_input =
+                (InfType *)gpuMalloc(proteinEmb.size() * sizeof(InfType));
+
+            // Dealer protein mask remains zero for every chunk.
+            proteinEmb.zero();
+
+            const bool externalKeyIO =
+                std::getenv(
+                    "DDG_DEALER_EXTERNAL_KEY_IO"
+                ) != nullptr;
+
+            const char *slotRootEnv =
+                std::getenv("DDG_KEY_SLOT_ROOT");
+
+            std::string slotRoot;
+            int outFd = -1;
+
+            if (externalKeyIO) {
+                if (!(slotRootEnv && slotRootEnv[0])) {
+                    fprintf(
+                        stderr,
+                        "[DeepDTAGen] "
+                        "DDG_DEALER_EXTERNAL_KEY_IO requires "
+                        "DDG_KEY_SLOT_ROOT\n"
+                    );
+                    exit(1);
+                }
+
+                slotRoot =
+                    std::string(slotRootEnv);
+
+                std::filesystem::create_directories(
+                    slotRoot
+                );
+
+                printf(
+                    "[DeepDTAGen] dealer bounded-key mode: "
+                    "party=%d slot_root=%s\n",
+                    party,
+                    slotRoot.c_str()
+                );
+
+                printf(
+                    "[DeepDTAGen] dealer key slot io=%s\n",
+                    std::getenv("DDG_LEGACY_SLOT_IO")
+                        ? "legacy-direct+fsync"
+                        : "buffered-ephemeral"
+                );
+            }
+            else {
+                std::string outFile =
+                    keyFileName +
+                    "_inference_key" +
+                    std::to_string(party) +
+                    ".dat";
+
+                outFd =
+                    openForWriting(outFile);
+            }
+
+            size_t expectedChunkKeySize = 0;
+
+            for (int chunk = 0; chunk < nChunks; ++chunk) {
+                char chunkName[64];
+                snprintf(
+                    chunkName,
+                    sizeof(chunkName),
+                    "chunk_%05d",
+                    chunk
+                );
+
+                std::string chunkDir =
+                    chunkRoot + "/" + std::string(chunkName);
+
+                printf(
+                    "[DeepDTAGen] dealer chunk %d/%d: %s\n",
+                    chunk + 1,
+                    nChunks,
+                    chunkDir.c_str()
+                );
+
+                auto profDealerInputStart =
+                    std::chrono::high_resolution_clock::now();
+
+                loadShare(chunkDir + "/x_share0.dat", X);
+                loadShare(chunkDir + "/adj_share0.dat", A_hat);
+                loadShare(chunkDir + "/mask_share0.dat", maskTiled);
+
+                auto profDealerInputEnd =
+                    std::chrono::high_resolution_clock::now();
+
+                u64 profDealerInputUs =
+                    std::chrono::duration_cast<
+                        std::chrono::microseconds
+                    >(
+                        profDealerInputEnd -
+                        profDealerInputStart
+                    ).count();
+
+                auto profDealerH2DStart =
+                    std::chrono::high_resolution_clock::now();
+
+                checkCudaErrors(
+                    cudaMemcpy(
+                        d_X_input,
+                        X.data,
+                        X.size() * sizeof(InfType),
+                        cudaMemcpyHostToDevice
+                    )
+                );
+                checkCudaErrors(
+                    cudaMemcpy(
+                        d_A_hat_input,
+                        A_hat.data,
+                        A_hat.size() * sizeof(InfType),
+                        cudaMemcpyHostToDevice
+                    )
+                );
+                checkCudaErrors(
+                    cudaMemcpy(
+                        d_mask_input,
+                        maskTiled.data,
+                        maskTiled.size() * sizeof(InfType),
+                        cudaMemcpyHostToDevice
+                    )
+                );
+                checkCudaErrors(
+                    cudaMemset(
+                        d_protein_input,
+                        0,
+                        proteinEmb.size() * sizeof(InfType)
+                    )
+                );
+
+                auto profDealerH2DEnd =
+                    std::chrono::high_resolution_clock::now();
+
+                u64 profDealerH2DUs =
+                    std::chrono::duration_cast<
+                        std::chrono::microseconds
+                    >(
+                        profDealerH2DEnd -
+                        profDealerH2DStart
+                    ).count();
+
+                // Rebind the live input tensors because forward/keygen may
+                // mutate internal device pointers/state.
+                X.d_data = d_X_input;
+                A_hat.d_data = d_A_hat_input;
+                maskTiled.d_data = d_mask_input;
+                proteinEmb.d_data = d_protein_input;
+
+                auto profDealerKeygenStart =
+                    std::chrono::high_resolution_clock::now();
+
+                auto &out = model->forward(X);
+                fss->output(out);
+
+                auto profDealerKeygenEnd =
+                    std::chrono::high_resolution_clock::now();
+
+                u64 profDealerKeygenUs =
+                    std::chrono::duration_cast<
+                        std::chrono::microseconds
+                    >(
+                        profDealerKeygenEnd -
+                        profDealerKeygenStart
+                    ).count();
+
+                size_t chunkKeySize = 0;
+                u64 profDealerSlotWriteUs = 0;
+                u64 profDealerAckWaitUs = 0;
+
+                if (!externalKeyIO) {
+                    auto profSlotWriteStart =
+                        std::chrono::high_resolution_clock::now();
+
+                    chunkKeySize =
+                        fss->flushChunk(outFd);
+
+                    auto profSlotWriteEnd =
+                        std::chrono::high_resolution_clock::now();
+
+                    profDealerSlotWriteUs =
+                        std::chrono::duration_cast<
+                            std::chrono::microseconds
+                        >(
+                            profSlotWriteEnd -
+                            profSlotWriteStart
+                        ).count();
+                }
+                else {
+                    std::string slotFile =
+                        ddgKeySlotPath(
+                            slotRoot,
+                            party
+                        );
+
+                    std::string tmpFile =
+                        slotFile + ".tmp";
+
+                    std::string readyFile =
+                        ddgKeyMarkerPath(
+                            slotRoot,
+                            party,
+                            "ready",
+                            chunk
+                        );
+
+                    std::string ackFile =
+                        ddgKeyMarkerPath(
+                            slotRoot,
+                            party,
+                            "ack",
+                            chunk
+                        );
+
+                    std::error_code ec;
+
+                    std::filesystem::remove(
+                        tmpFile,
+                        ec
+                    );
+                    ec.clear();
+
+                    std::filesystem::remove(
+                        readyFile,
+                        ec
+                    );
+                    ec.clear();
+
+                    std::filesystem::remove(
+                        ackFile,
+                        ec
+                    );
+                    ec.clear();
+
+                    auto profSlotWriteStart =
+                        std::chrono::high_resolution_clock::now();
+
+                    int slotFd = -1;
+
+                    if (std::getenv("DDG_LEGACY_SLOT_IO")) {
+                        // Legacy EzPC path: O_DIRECT.
+                        slotFd =
+                            openForWriting(
+                                tmpFile
+                            );
+                    }
+                    else {
+                        // Bounded key slots are ephemeral producer-consumer
+                        // objects. Use normal buffered I/O so the generated
+                        // key can be handed to the local evaluator through
+                        // the OS page cache instead of forcing every chunk
+                        // through the block device.
+                        slotFd = open(
+                            tmpFile.c_str(),
+                            O_WRONLY |
+                            O_LARGEFILE |
+                            O_TRUNC |
+                            O_CREAT,
+                            0644
+                        );
+
+                        if (slotFd == -1) {
+                            perror("open buffered dealer key slot");
+                            exit(1);
+                        }
+                    }
+
+                    chunkKeySize =
+                        fss->flushChunk(
+                            slotFd
+                        );
+
+                    // The bounded slot is consumed immediately and deleted
+                    // after evaluator ACK, so crash durability is unnecessary.
+                    // write completion + close + atomic rename + ready marker
+                    // provide the required producer-consumer ordering.
+                    //
+                    // DDG_LEGACY_SLOT_IO restores the former O_DIRECT+fsync
+                    // behaviour for regression/debugging.
+                    if (std::getenv("DDG_LEGACY_SLOT_IO")) {
+                        assert(
+                            0 == fsync(slotFd) &&
+                            "slot fsync error!"
+                        );
+                    }
+
+                    closeFile(slotFd);
+
+                    // Publish the completed slot atomically:
+                    // evaluator never observes the temporary file.
+                    std::filesystem::remove(
+                        slotFile,
+                        ec
+                    );
+                    ec.clear();
+
+                    std::filesystem::rename(
+                        tmpFile,
+                        slotFile,
+                        ec
+                    );
+
+                    if (ec) {
+                        fprintf(
+                            stderr,
+                            "[DeepDTAGen] slot rename failed: "
+                            "%s -> %s: %s\n",
+                            tmpFile.c_str(),
+                            slotFile.c_str(),
+                            ec.message().c_str()
+                        );
+                        exit(1);
+                    }
+
+                    // Only publish ready after the full key has
+                    // been written, closed and atomically renamed.
+                    ddgCreateMarker(
+                        readyFile
+                    );
+
+                    auto profSlotWriteEnd =
+                        std::chrono::high_resolution_clock::now();
+
+                    profDealerSlotWriteUs =
+                        std::chrono::duration_cast<
+                            std::chrono::microseconds
+                        >(
+                            profSlotWriteEnd -
+                            profSlotWriteStart
+                        ).count();
+
+                    printf(
+                        "[DeepDTAGen] dealer slot ready: "
+                        "party=%d chunk=%d bytes=%zu\n",
+                        party,
+                        chunk,
+                        chunkKeySize
+                    );
+
+                    // D2-B correctness mode intentionally waits
+                    // until the evaluator finishes the online
+                    // computation before reusing this slot.
+                    auto profAckWaitStart =
+                        std::chrono::high_resolution_clock::now();
+
+                    ddgWaitForFile(
+                        ackFile,
+                        "evaluator ack"
+                    );
+
+                    auto profAckWaitEnd =
+                        std::chrono::high_resolution_clock::now();
+
+                    profDealerAckWaitUs =
+                        std::chrono::duration_cast<
+                            std::chrono::microseconds
+                        >(
+                            profAckWaitEnd -
+                            profAckWaitStart
+                        ).count();
+
+                    printf(
+                        "[DeepDTAGen] dealer slot acked: "
+                        "party=%d chunk=%d\n",
+                        party,
+                        chunk
+                    );
+
+                    std::filesystem::remove(
+                        readyFile,
+                        ec
+                    );
+                    ec.clear();
+
+                    std::filesystem::remove(
+                        ackFile,
+                        ec
+                    );
+                    ec.clear();
+
+                    // The evaluator has already copied the key
+                    // into its fixed RAM buffer.
+                    std::filesystem::remove(
+                        slotFile,
+                        ec
+                    );
+                }
+
+                printf(
+                    "[DDG_PROFILE][DEALER] "
+                    "party=%d chunk=%d "
+                    "input_load_us=%lu "
+                    "h2d_us=%lu "
+                    "keygen_us=%lu "
+                    "slot_write_us=%lu "
+                    "ack_wait_us=%lu\n",
+                    party,
+                    chunk,
+                    profDealerInputUs,
+                    profDealerH2DUs,
+                    profDealerKeygenUs,
+                    profDealerSlotWriteUs,
+                    profDealerAckWaitUs
+                );
+
+                printf(
+                    "[DeepDTAGen] dealer chunk %d key bytes = %zu\n",
+                    chunk,
+                    chunkKeySize
+                );
+
+                if (chunk == 0) {
+                    expectedChunkKeySize = chunkKeySize;
+                }
+                else if (chunkKeySize != expectedChunkKeySize) {
+                    fprintf(
+                        stderr,
+                        "[DeepDTAGen] ERROR: key size changed: "
+                        "expected=%zu actual=%zu chunk=%d\n",
+                        expectedChunkKeySize,
+                        chunkKeySize,
+                        chunk
+                    );
+                    exit(1);
+                }
+            }
+
+            if (!externalKeyIO) {
+                assert(
+                    0 == fsync(outFd) &&
+                    "sync error!"
+                );
+
+                closeFile(outFd);
+            }
+
+            gpuFree(d_X_input);
+            gpuFree(d_A_hat_input);
+            gpuFree(d_mask_input);
+            gpuFree(d_protein_input);
+
+            fss->finalize();
+
+            printf(
+                "[DeepDTAGen] persistent dealer complete: "
+                "%d chunks, %zu bytes/chunk\n",
+                nChunks,
+                expectedChunkKeySize
+            );
+        }
     }
     else
     {
@@ -303,6 +915,582 @@ int main(int argc, char *argv[])
         model->setBackend(fss);
         model->optimize();
 
+        const char *evalChunkRootEnv =
+            std::getenv("DDG_EVAL_CHUNK_ROOT");
+
+        // Persistent fixed-shape evaluator.
+        //
+        // The model, CUDA context, peer connection and one-chunk key buffer
+        // remain alive across all chunks.  The sequential key file is read
+        // one fixed-size chunk at a time.
+        if (evalChunkRootEnv && evalChunkRootEnv[0]) {
+            const char *evalChunksEnv =
+                std::getenv("DDG_EVAL_CHUNKS");
+
+            int nChunks =
+                evalChunksEnv ? std::atoi(evalChunksEnv) : 0;
+
+            if (nChunks <= 0) {
+                fprintf(
+                    stderr,
+                    "[DeepDTAGen] DDG_EVAL_CHUNKS must be >= 1 "
+                    "when DDG_EVAL_CHUNK_ROOT is set\n"
+                );
+                exit(1);
+            }
+
+            if (std::getenv("DDG_INFERENCE_ITERS")) {
+                fprintf(
+                    stderr,
+                    "[DeepDTAGen] DDG_INFERENCE_ITERS is not "
+                    "supported in persistent evaluator mode\n"
+                );
+                exit(1);
+            }
+
+            std::string evalChunkRoot(evalChunkRootEnv);
+
+            const bool externalKeyIO =
+                std::getenv(
+                    "DDG_EVAL_EXTERNAL_KEY_IO"
+                ) != nullptr;
+
+            const char *slotRootEnv =
+                std::getenv("DDG_KEY_SLOT_ROOT");
+
+            std::string slotRoot;
+
+            if (externalKeyIO) {
+                if (!(slotRootEnv && slotRootEnv[0])) {
+                    fprintf(
+                        stderr,
+                        "[DeepDTAGen] "
+                        "DDG_EVAL_EXTERNAL_KEY_IO requires "
+                        "DDG_KEY_SLOT_ROOT\n"
+                    );
+                    exit(1);
+                }
+
+                slotRoot =
+                    std::string(slotRootEnv);
+
+                if (fss->fd != -1) {
+                    fprintf(
+                        stderr,
+                        "[DeepDTAGen] external evaluator "
+                        "expected fd=-1, got %d\n",
+                        fss->fd
+                    );
+                    exit(1);
+                }
+
+                printf(
+                    "[DeepDTAGen] evaluator bounded-key mode: "
+                    "party=%d slot_root=%s\n",
+                    party,
+                    slotRoot.c_str()
+                );
+
+                printf(
+                    "[DeepDTAGen] evaluator key slot io=%s\n",
+                    std::getenv("DDG_LEGACY_SLOT_IO")
+                        ? "legacy-direct"
+                        : "buffered-ephemeral"
+                );
+            }
+
+            printf(
+                "[DeepDTAGen] persistent evaluator: "
+                "chunks=%d BATCH=%d key_chunk=%zu\n",
+                nChunks,
+                BATCH,
+                fss->keySize
+            );
+
+            // One reusable set of device input buffers.
+            InfType *d_X_work =
+                (InfType *)gpuMalloc(
+                    X.size() * sizeof(InfType)
+                );
+            InfType *d_A_hat_work =
+                (InfType *)gpuMalloc(
+                    A_hat.size() * sizeof(InfType)
+                );
+            InfType *d_maskTiled_work =
+                (InfType *)gpuMalloc(
+                    maskTiled.size() * sizeof(InfType)
+                );
+            InfType *d_proteinEmb_work =
+                (InfType *)gpuMalloc(
+                    proteinEmb.size() * sizeof(InfType)
+                );
+
+            std::vector<u64> chunkTimes;
+            u64 totalCommBytes = 0;
+
+            // Sequential-file mode starts at chunk 0.
+            // External-slot mode has no persistent key fd.
+            if (!externalKeyIO) {
+                if (lseek(fss->fd, 0, SEEK_SET) < 0) {
+                    perror("lseek");
+                    exit(1);
+                }
+            }
+
+            for (int chunk = 0; chunk < nChunks; ++chunk) {
+                char chunkName[64];
+                snprintf(
+                    chunkName,
+                    sizeof(chunkName),
+                    "chunk_%05d",
+                    chunk
+                );
+
+                std::string chunkDir =
+                    evalChunkRoot + "/" +
+                    std::string(chunkName);
+
+                printf(
+                    "[DeepDTAGen] evaluator chunk %d/%d: %s\n",
+                    chunk + 1,
+                    nChunks,
+                    chunkDir.c_str()
+                );
+
+                // Refresh this party's input shares.
+                auto profEvalInputStart =
+                    std::chrono::high_resolution_clock::now();
+
+                loadShare(
+                    chunkDir + "/x_share" +
+                    std::to_string(party) + ".dat",
+                    X
+                );
+                loadShare(
+                    chunkDir + "/adj_share" +
+                    std::to_string(party) + ".dat",
+                    A_hat
+                );
+                loadShare(
+                    chunkDir + "/mask_share" +
+                    std::to_string(party) + ".dat",
+                    maskTiled
+                );
+
+                // proteinEmb is public: P0 holds zero, P1 holds P.
+                if (party == 1) {
+                    loadShare(
+                        chunkDir + "/protein_emb.dat",
+                        proteinEmb
+                    );
+                }
+                else {
+                    proteinEmb.zero();
+                }
+
+                auto profEvalInputEnd =
+                    std::chrono::high_resolution_clock::now();
+
+                u64 profEvalInputUs =
+                    std::chrono::duration_cast<
+                        std::chrono::microseconds
+                    >(
+                        profEvalInputEnd -
+                        profEvalInputStart
+                    ).count();
+
+                u64 profEvalKeyWaitUs = 0;
+                u64 profEvalKeyReadUs = 0;
+
+                if (!externalKeyIO) {
+                    // Existing sequential-file path.
+                    auto profKeyReadStart =
+                        std::chrono::high_resolution_clock::now();
+
+                    readKey(
+                        fss->fd,
+                        fss->keySize,
+                        fss->startPtr,
+                        NULL
+                    );
+
+                    auto profKeyReadEnd =
+                        std::chrono::high_resolution_clock::now();
+
+                    profEvalKeyReadUs =
+                        std::chrono::duration_cast<
+                            std::chrono::microseconds
+                        >(
+                            profKeyReadEnd -
+                            profKeyReadStart
+                        ).count();
+                }
+                else {
+                    std::string readyFile =
+                        ddgKeyMarkerPath(
+                            slotRoot,
+                            party,
+                            "ready",
+                            chunk
+                        );
+
+                    std::string slotFile =
+                        ddgKeySlotPath(
+                            slotRoot,
+                            party
+                        );
+
+                    auto profKeyWaitStart =
+                        std::chrono::high_resolution_clock::now();
+
+                    ddgWaitForFile(
+                        readyFile,
+                        "dealer ready"
+                    );
+
+                    auto profKeyWaitEnd =
+                        std::chrono::high_resolution_clock::now();
+
+                    profEvalKeyWaitUs =
+                        std::chrono::duration_cast<
+                            std::chrono::microseconds
+                        >(
+                            profKeyWaitEnd -
+                            profKeyWaitStart
+                        ).count();
+
+                    if (
+                        !std::filesystem::exists(
+                            slotFile
+                        )
+                    ) {
+                        fprintf(
+                            stderr,
+                            "[DeepDTAGen] ready marker exists "
+                            "but key slot is missing: %s\n",
+                            slotFile.c_str()
+                        );
+                        exit(1);
+                    }
+
+                    size_t slotBytes =
+                        static_cast<size_t>(
+                            std::filesystem::file_size(
+                                slotFile
+                            )
+                        );
+
+                    if (slotBytes != fss->keySize) {
+                        fprintf(
+                            stderr,
+                            "[DeepDTAGen] slot size mismatch: "
+                            "expected=%zu actual=%zu "
+                            "party=%d chunk=%d\n",
+                            fss->keySize,
+                            slotBytes,
+                            party,
+                            chunk
+                        );
+                        exit(1);
+                    }
+
+                    auto profKeyReadStart =
+                        std::chrono::high_resolution_clock::now();
+
+                    int slotFd = -1;
+
+                    if (std::getenv("DDG_LEGACY_SLOT_IO")) {
+                        slotFd =
+                            openForReading(
+                                slotFile
+                            );
+                    }
+                    else {
+                        slotFd = open(
+                            slotFile.c_str(),
+                            O_RDONLY |
+                            O_LARGEFILE
+                        );
+
+                        if (slotFd == -1) {
+                            perror("open buffered evaluator key slot");
+                            exit(1);
+                        }
+                    }
+
+                    readKey(
+                        slotFd,
+                        fss->keySize,
+                        fss->startPtr,
+                        NULL
+                    );
+
+                    closeFile(slotFd);
+
+                    auto profKeyReadEnd =
+                        std::chrono::high_resolution_clock::now();
+
+                    profEvalKeyReadUs =
+                        std::chrono::duration_cast<
+                            std::chrono::microseconds
+                        >(
+                            profKeyReadEnd -
+                            profKeyReadStart
+                        ).count();
+
+                    printf(
+                        "[DeepDTAGen] evaluator slot loaded: "
+                        "party=%d chunk=%d bytes=%zu\n",
+                        party,
+                        chunk,
+                        fss->keySize
+                    );
+                }
+
+                // Refresh the reusable GPU input buffers with this chunk.
+                auto profEvalH2DStart =
+                    std::chrono::high_resolution_clock::now();
+
+                checkCudaErrors(
+                    cudaMemcpy(
+                        d_X_work,
+                        X.data,
+                        X.size() * sizeof(InfType),
+                        cudaMemcpyHostToDevice
+                    )
+                );
+                checkCudaErrors(
+                    cudaMemcpy(
+                        d_A_hat_work,
+                        A_hat.data,
+                        A_hat.size() * sizeof(InfType),
+                        cudaMemcpyHostToDevice
+                    )
+                );
+                checkCudaErrors(
+                    cudaMemcpy(
+                        d_maskTiled_work,
+                        maskTiled.data,
+                        maskTiled.size() * sizeof(InfType),
+                        cudaMemcpyHostToDevice
+                    )
+                );
+                checkCudaErrors(
+                    cudaMemcpy(
+                        d_proteinEmb_work,
+                        proteinEmb.data,
+                        proteinEmb.size() * sizeof(InfType),
+                        cudaMemcpyHostToDevice
+                    )
+                );
+
+                auto profEvalH2DEnd =
+                    std::chrono::high_resolution_clock::now();
+
+                u64 profEvalH2DUs =
+                    std::chrono::duration_cast<
+                        std::chrono::microseconds
+                    >(
+                        profEvalH2DEnd -
+                        profEvalH2DStart
+                    ).count();
+
+                X.d_data = d_X_work;
+                A_hat.d_data = d_A_hat_work;
+                maskTiled.d_data = d_maskTiled_work;
+                proteinEmb.d_data = d_proteinEmb_work;
+
+                // Reset per-forward backend state, but keep the peer,
+                // model and key allocation alive.
+                fss->keyBuf = fss->startPtr;
+                fss->s.reset();
+                fss->sxsMatmulIdx = 0;
+                fss->resetLeaves();
+
+                if (BATCH == 1) {
+                    fss->registerLeaf(X.d_data);
+                    fss->registerLeaf(A_hat.d_data);
+                    fss->registerLeaf(maskTiled.d_data);
+                    fss->registerLeaf(proteinEmb.d_data);
+                }
+                else {
+                    for (int b = 0; b < BATCH; ++b) {
+                        fss->registerLeaf(
+                            X.d_data +
+                            b * Nmax * FEAT
+                        );
+                    }
+
+                    for (int b = 0; b < BATCH; ++b) {
+                        fss->registerLeaf(
+                            A_hat.d_data +
+                            b * Nmax * Nmax
+                        );
+                    }
+
+                    fss->registerLeaf(
+                        maskTiled.d_data
+                    );
+                    fss->registerLeaf(
+                        proteinEmb.d_data
+                    );
+                }
+
+                // Both parties may finish key I/O at different times.
+                // Synchronize immediately before online computation.
+                auto profEvalSyncStart =
+                    std::chrono::high_resolution_clock::now();
+
+                fss->peer->sync();
+
+                auto profEvalSyncEnd =
+                    std::chrono::high_resolution_clock::now();
+
+                u64 profEvalSyncUs =
+                    std::chrono::duration_cast<
+                        std::chrono::microseconds
+                    >(
+                        profEvalSyncEnd -
+                        profEvalSyncStart
+                    ).count();
+
+                auto commStart =
+                    fss->peer->bytesSent() +
+                    fss->peer->bytesReceived();
+
+                auto start =
+                    std::chrono::high_resolution_clock::now();
+
+                auto &out = model->forward(X);
+                fss->output(out);
+
+                auto end =
+                    std::chrono::high_resolution_clock::now();
+
+                u64 elapsed =
+                    std::chrono::duration_cast<
+                        std::chrono::microseconds
+                    >(end - start).count();
+
+                chunkTimes.push_back(elapsed);
+
+                auto commEnd =
+                    fss->peer->bytesSent() +
+                    fss->peer->bytesReceived();
+
+                u64 chunkComm =
+                    commEnd - commStart;
+
+                totalCommBytes += chunkComm;
+
+                printf(
+                    "[DDG_PROFILE][EVAL] "
+                    "party=%d chunk=%d "
+                    "input_load_us=%lu "
+                    "key_wait_us=%lu "
+                    "key_read_us=%lu "
+                    "h2d_us=%lu "
+                    "sync_us=%lu "
+                    "compute_us=%lu "
+                    "comm_bytes=%lu\n",
+                    party,
+                    chunk,
+                    profEvalInputUs,
+                    profEvalKeyWaitUs,
+                    profEvalKeyReadUs,
+                    profEvalH2DUs,
+                    profEvalSyncUs,
+                    elapsed,
+                    chunkComm
+                );
+
+                printf(
+                    "[DeepDTAGen] evaluator chunk %d "
+                    "compute_us=%lu comm=%lu\n",
+                    chunk,
+                    elapsed,
+                    chunkComm
+                );
+
+                // fss->output() reconstructs the final host output
+                // onto party 0.  Capture it before the next forward.
+                if (party == 0) {
+                    int nOut = (int)out.size();
+
+                    for (int j = 0; j < nOut; ++j) {
+                        int32_t sv =
+                            (int32_t)(uint32_t)
+                            (uint64_t)out.data[j];
+
+                        double aff =
+                            (double)sv /
+                            (double)(1LL << scale);
+
+                        int globalIdx =
+                            chunk * BATCH + j;
+
+                        printf(
+                            "AFFINITY_GLOBAL[%d]=%.6f\n",
+                            globalIdx,
+                            aff
+                        );
+                    }
+                }
+
+                if (externalKeyIO) {
+                    std::string ackFile =
+                        ddgKeyMarkerPath(
+                            slotRoot,
+                            party,
+                            "ack",
+                            chunk
+                        );
+
+                    ddgCreateMarker(
+                        ackFile
+                    );
+
+                    printf(
+                        "[DeepDTAGen] evaluator slot ack: "
+                        "party=%d chunk=%d\n",
+                        party,
+                        chunk
+                    );
+                }
+            }
+
+            gpuFree(d_X_work);
+            gpuFree(d_A_hat_work);
+            gpuFree(d_maskTiled_work);
+            gpuFree(d_proteinEmb_work);
+
+            fss->close();
+
+            u64 totalCompute = std::reduce(
+                chunkTimes.begin(),
+                chunkTimes.end(),
+                (u64)0
+            );
+
+            double avgCompute =
+                chunkTimes.empty()
+                    ? 0.0
+                    : (double)totalCompute /
+                      (double)chunkTimes.size();
+
+            printf(
+                "[DeepDTAGen] persistent evaluator complete: "
+                "chunks=%d total_compute_us=%lu "
+                "avg_compute_us=%.3f total_comm=%lu\n",
+                nChunks,
+                totalCompute,
+                avgCompute,
+                totalCommBytes
+            );
+
+            return 0;
+        }
+
         std::vector<u64> times;
         u64 commBytes = 0;
         lseek(fss->fd, 0, SEEK_SET);
@@ -327,8 +1515,24 @@ int main(int argc, char *argv[])
         InfType *d_maskTiled_work  = (InfType *)gpuMalloc(maskTiled.size()  * sizeof(InfType));
         InfType *d_proteinEmb_work = (InfType *)gpuMalloc(proteinEmb.size() * sizeof(InfType));
 
+        // Production inference should execute the MPC graph exactly once.
+        // Historical benchmarking used 11 forwards (1 warmup + 10 measured).
+        // Keep that mode available explicitly via DDG_INFERENCE_ITERS=11.
+        int inferenceIters = 1;
+        if (const char *env = std::getenv("DDG_INFERENCE_ITERS")) {
+            inferenceIters = std::atoi(env);
+            if (inferenceIters <= 0) {
+                fprintf(stderr,
+                        "[DeepDTAGen] DDG_INFERENCE_ITERS must be >= 1\n");
+                exit(1);
+            }
+        }
+
+        printf("[DeepDTAGen] inference iterations = %d\n",
+               inferenceIters);
+
         Tensor<InfType> *out_ptr = nullptr;   // capture last forward output
-        for (int i = 0; i < 11; i++)
+        for (int i = 0; i < inferenceIters; i++)
         {
             fss->keyBuf = fss->startPtr;
             fss->s.reset();
@@ -382,8 +1586,14 @@ int main(int argc, char *argv[])
             fss->output(out);
             out_ptr = &out;   // model holds this tensor; stable across iters
             auto end = std::chrono::high_resolution_clock::now();
-            if (i > 0)
-                times.push_back(std::chrono::duration_cast<std::chrono::microseconds>(end - start).count());
+            // Benchmark mode (>1 iteration): iteration 0 is warmup.
+            // Production mode (1 iteration): measure that single execution.
+            if (inferenceIters == 1 || i > 0)
+                times.push_back(
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        end - start
+                    ).count()
+                );
             auto commEnd = fss->peer->bytesSent() + fss->peer->bytesReceived();
             if (i == 0)
                 commBytes = commEnd - commStart;

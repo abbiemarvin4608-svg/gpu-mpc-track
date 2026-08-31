@@ -96,11 +96,184 @@ public:
         initGPUMemPool();
         if (keyFile.compare("") != 0)
         {
-            auto filename = keyFile + "_inference_key" + std::to_string(party) + ".dat";
-            keySize = std::filesystem::file_size(filename);
-            fd = openForReading(filename);
-            // FIX: disable pinning for eval — 2 concurrent parties on 8GB GPU OOM
-            getAlignedBuf(&keyBuf, keySize, false);
+            auto filename =
+                keyFile + "_inference_key" +
+                std::to_string(party) + ".dat";
+
+            const char *explicitBytesEnv =
+                std::getenv("DDG_EVAL_KEY_CHUNK_BYTES");
+
+            const bool externalKeyIO =
+                std::getenv("DDG_EVAL_EXTERNAL_KEY_IO") != nullptr;
+
+            if (explicitBytesEnv && explicitBytesEnv[0]) {
+                char *endPtr = nullptr;
+
+                unsigned long long parsed =
+                    std::strtoull(
+                        explicitBytesEnv,
+                        &endPtr,
+                        10
+                    );
+
+                if (
+                    parsed == 0 ||
+                    endPtr == explicitBytesEnv ||
+                    *endPtr != '\0'
+                ) {
+                    fprintf(
+                        stderr,
+                        "[DDGOrcaEval] invalid "
+                        "DDG_EVAL_KEY_CHUNK_BYTES=%s\n",
+                        explicitBytesEnv
+                    );
+                    exit(1);
+                }
+
+                keySize = static_cast<size_t>(parsed);
+
+                if (keySize % 4096 != 0) {
+                    fprintf(
+                        stderr,
+                        "[DDGOrcaEval] explicit key chunk "
+                        "size %zu is not 4096-byte aligned\n",
+                        keySize
+                    );
+                    exit(1);
+                }
+
+                printf(
+                    "[DDGOrcaEval] explicit key chunk "
+                    "bytes=%zu external_io=%d\n",
+                    keySize,
+                    externalKeyIO ? 1 : 0
+                );
+
+                // Compatibility/test mode:
+                // explicit chunk size, but still consume the normal key file.
+                if (!externalKeyIO) {
+                    if (!std::filesystem::exists(filename)) {
+                        fprintf(
+                            stderr,
+                            "[DDGOrcaEval] missing key file: %s\n",
+                            filename.c_str()
+                        );
+                        exit(1);
+                    }
+
+                    size_t totalKeySize =
+                        static_cast<size_t>(
+                            std::filesystem::file_size(filename)
+                        );
+
+                    if (totalKeySize < keySize) {
+                        fprintf(
+                            stderr,
+                            "[DDGOrcaEval] key file too small: "
+                            "total=%zu chunk=%zu\n",
+                            totalKeySize,
+                            keySize
+                        );
+                        exit(1);
+                    }
+
+                    fd = openForReading(filename);
+                }
+                else {
+                    // D2 pipeline mode:
+                    // no key file is required at constructor time.
+                    // Persistent evaluator code will fill startPtr
+                    // from a bounded key slot for each chunk.
+                    fd = -1;
+                }
+            }
+            else {
+                if (externalKeyIO) {
+                    fprintf(
+                        stderr,
+                        "[DDGOrcaEval] "
+                        "DDG_EVAL_EXTERNAL_KEY_IO requires "
+                        "DDG_EVAL_KEY_CHUNK_BYTES\n"
+                    );
+                    exit(1);
+                }
+
+                size_t totalKeySize =
+                    static_cast<size_t>(
+                        std::filesystem::file_size(filename)
+                    );
+
+                // Default one-shot evaluator:
+                // the whole file is one key chunk.
+                keySize = totalKeySize;
+
+                // Existing persistent sequential-file mode.
+                if (const char *chunksEnv =
+                        std::getenv("DDG_EVAL_CHUNKS")) {
+
+                    long nChunks =
+                        std::strtol(
+                            chunksEnv,
+                            nullptr,
+                            10
+                        );
+
+                    if (nChunks <= 0) {
+                        fprintf(
+                            stderr,
+                            "[DDGOrcaEval] DDG_EVAL_CHUNKS "
+                            "must be >= 1\n"
+                        );
+                        exit(1);
+                    }
+
+                    if (
+                        totalKeySize %
+                        static_cast<size_t>(nChunks) != 0
+                    ) {
+                        fprintf(
+                            stderr,
+                            "[DDGOrcaEval] key file size %zu "
+                            "is not divisible by chunks=%ld\n",
+                            totalKeySize,
+                            nChunks
+                        );
+                        exit(1);
+                    }
+
+                    keySize =
+                        totalKeySize /
+                        static_cast<size_t>(nChunks);
+
+                    if (keySize % 4096 != 0) {
+                        fprintf(
+                            stderr,
+                            "[DDGOrcaEval] chunk key size %zu "
+                            "is not 4096-byte aligned\n",
+                            keySize
+                        );
+                        exit(1);
+                    }
+
+                    printf(
+                        "[DDGOrcaEval] sequential key: "
+                        "total=%zu chunks=%ld chunk=%zu\n",
+                        totalKeySize,
+                        nChunks,
+                        keySize
+                    );
+                }
+
+                fd = openForReading(filename);
+            }
+
+            // Always allocate exactly one key chunk.
+            getAlignedBuf(
+                &keyBuf,
+                keySize,
+                false
+            );
+
             startPtr = keyBuf;
         }
         peer = new GpuPeer(compress);
@@ -295,7 +468,7 @@ public:
 
     void add(const std::vector<Tensor<T> *> &in, Tensor<T> &out)
     {
-        int tmpBw = bw - scale;
+        int tmpBw = bw;  // Fixed-point add preserves scale: use full ring
         int N = in[0]->size();
         std::vector<T *> gpuInp;
         for (int i = 0; i < in.size(); i++)
@@ -334,35 +507,92 @@ public:
         initCPURandomness();
         initGPUMemPool();
 
-        // ── MODIFIED: cap keyBufSize to fit in WSL2 box RAM ─────────────────
-        // Upstream hardcodes 20 GiB; this WSL2 box has 7.6 GiB total.
-        // This model's real keys are << 1 GiB (small batch-1 FCs, 3 GCN layers).
-        // Cap at 2 GiB with env override: DDG_KEYBUF_CAP_GB.
+        // Dealer key buffer.
+        //
+        // The previous 20 GiB hard cap was introduced for an older
+        // small-memory development machine.  BW64 batched DeepDTAGen
+        // needs substantially more key material, so scalability
+        // experiments allow up to 64 GiB.
+        //
+        // 64 GiB is only the hard upper bound.  The actual allocation is
+        // controlled by DDG_KEYBUF_CAP_GB and remains 2 GiB by default.
+        constexpr size_t HARD_CAP_GB = 64;
+
         const char *cap_env = std::getenv("DDG_KEYBUF_CAP_GB");
-        size_t cap_gb = cap_env ? std::atoi(cap_env) : 2;
-        keyBufSize = std::min(20UL * OneGB, cap_gb * OneGB);
+        size_t cap_gb = cap_env
+            ? std::strtoull(cap_env, nullptr, 10)
+            : 2;
+
+        if (cap_gb < 1 || cap_gb > HARD_CAP_GB) {
+            printf("[DDGOrcaKeygen] invalid DDG_KEYBUF_CAP_GB=%zu; "
+                   "valid range is 1..%zu GiB\n",
+                   cap_gb, HARD_CAP_GB);
+            exit(1);
+        }
+
+        keyBufSize = cap_gb * OneGB;
+
+        printf("[DDGOrcaKeygen] key buffer cap = %zu GiB\n",
+               cap_gb);
 
         getAlignedBuf(&keyBuf, keyBufSize, true);
         startPtr = keyBuf;
     }
 
-    void close()
+    // Write one generated key chunk and reuse the same pinned buffer.
+    // Randomness state deliberately remains alive across chunks.
+    size_t flushChunk(int fd)
     {
         size_t keySize = keyBuf - startPtr;
         size_t padding = 4096 - (keySize % 4096);
+
         char *zeros = new char[padding];
         memset(zeros, 0, padding);
+
         memcpy(keyBuf, zeros, padding);
         keyBuf += padding;
         keySize += padding;
-        assert(keySize < keyBufSize && "Key buffer overflow — raise DDG_KEYBUF_CAP_GB");
-        int fd = openForWriting(keyFile + "_inference_key" + std::to_string(party) + ".dat");
+
+        delete[] zeros;
+
+        assert(keySize < keyBufSize &&
+               "Key buffer overflow — raise DDG_KEYBUF_CAP_GB");
+
         writeKeyBuf(fd, keySize, startPtr);
-        assert(0 == fsync(fd) && "sync error!");
-        closeFile(fd);
-        cpuFree(startPtr, true);
+
+        // Persistent dealer: next chunk starts from the same allocation.
+        keyBuf = startPtr;
+
+        return keySize;
+    }
+
+    // Destroy resources only when the dealer process is really finished.
+    void finalize()
+    {
+        if (startPtr != nullptr) {
+            cpuFree(startPtr, true);
+            startPtr = nullptr;
+            keyBuf = nullptr;
+        }
+
         destroyGPURandomness();
         destroyCPURandomness();
+    }
+
+    // Backward-compatible one-chunk behaviour.
+    void close()
+    {
+        int fd = openForWriting(
+            keyFile + "_inference_key" +
+            std::to_string(party) + ".dat"
+        );
+
+        flushChunk(fd);
+
+        assert(0 == fsync(fd) && "sync error!");
+        closeFile(fd);
+
+        finalize();
     }
 
     void conv2D(u64 fh, u64 fw, u64 padding, u64 stride, u64 ci, u64 co, const Tensor4D<T> &input, const Tensor2D<T> &filter, Tensor4D<T> &output, bool isFirst)
@@ -485,7 +715,7 @@ public:
 
     void add(const std::vector<Tensor<T> *> &in, Tensor<T> &out)
     {
-        int tmpBw = this->bw - this->scale;
+        int tmpBw = this->bw;  // Fixed-point add preserves scale: use full ring
         int N = in[0]->size();
         std::vector<T *> gpuInp;
         for (int i = 0; i < in.size(); i++)
